@@ -1,12 +1,13 @@
 {
   "name": "clemfun-ts",
-  "version": "0.1.10",
+  "version": "0.2.0",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
     "start": "node dist/index.js",
     "build": "rm -f schema.ts && tsc && tsc-alias",
     "build-win": "del schema.ts && tsc && tsc-alias",
+    "build-blank": "tsc && tsc-alias",
     "test": "tsc && tsc-alias && node dist/test.js"
   },
   "repository": {
