@@ -1,8 +1,7 @@
-import { StatusCode } from "./auxiliary";
 import { store } from "./internal";
 import prompt from "prompt-sync";
 import fs from "fs";
-import { LogReturn } from "./debug";
+import type { Route } from "./batching";
 
 export function Export(path?: string) {
     const g = GenerateSchema();
@@ -23,7 +22,7 @@ export function Export(path?: string) {
 }
 
 export function GetSchema() {
-    return DeClemDyn(GenerateSchema());
+    return RawSchema(GenerateSchema());
 }
 
 function SaveWithDefault(path: string, content: string, defaultName: string, extension: string, mode: '/' | '\\') {
@@ -46,97 +45,34 @@ function SaveWithDefault(path: string, content: string, defaultName: string, ext
 
 function SchemaToExport(schema: object) {
     const schemaString = SchemaToString(schema, 1);
-    return `enum StatusCode {\n   ${Object.entries(StatusCode).filter(([k, v]) => typeof v !== "string").map(([key, value]) => `${key} = ${value}`).join(",\n   ")
-        }\n}\nexport type Schema = ${schemaString
-        }\nconst raw = ${JSON.stringify(DeClemDyn(schema)).replace('"StatusCode.SuccessOK"', "StatusCode.SuccessOK")
-        }\nexport const schema = {
+    return `export type Schema = ${schemaString
+        }\nconst raw = JSON.parse(${JSON.stringify(JSON.stringify(RawSchema(schema)))})
+export const schema = {
    ...raw,
    "::": {}
 } as unknown as Schema;
 export default schema`;
 }
 
-function DeClemDyn(value: any, in$ = false) {
-    if (typeof value === "object") {
-        if (Array.isArray(value)) {
-            if (value.length === 2 && value[0] === "clemDyn") {
-                return DeDyn(value[1]);
-            }
-            return value.map((v) => DeClemDyn(v, in$));
+function RawSchema(schema: object) {
+    return Object.fromEntries(Object.entries(schema).map(([key, value]) => {
+        if (!key.startsWith("$")) return [key, RawSchema(value)];
+        if (key === "$" && Array.isArray(value)) {
+            return [key, value.map(RawFormat)];
         }
-        return Object.fromEntries(Object.entries(value).map(([key, value]) => {
-            if (key.startsWith("$") && typeof value === "object" && !Array.isArray(value[0])) {
-                if (!Array.isArray(value[1])) {
-                    return [key, DeClemDyn(value[1], true)];
-                } else if (value[1][0] !== "clemDyn") {
-                    return [key, DeClemDyn(value[1][0], true)];
-                }
-            }
-            return [key, DeClemDyn(value, key.startsWith("$") || in$)];
-        }));
-    }
-    if (in$) {
-        return StaticDedyn(value);
-    }
-    return value;
+        return [key, RawFormat(key === "$" ? value.format : value)];
+    }));
 }
 
-function StaticDedyn(value: unknown) {
-    /*
-    possibilities:
-    - [1, 2, 3]
-    - [number]
-    - number[]
-    - (boolean | number)[]
-    - "static string"
-    */
-    if (typeof value === "string") {
-        if (value.startsWith('"')) {
-            return value.slice(1, -1);
-        }
-        if (value.startsWith("[")) {
-            if (value.indexOf(",") !== -1) {
-                return value.slice(1, -1).split(", ").map((v) => StaticDedyn(v));
-            }
-            return [StaticDedyn(value.slice(1, -1))];
-        }
-        if (value.endsWith("[]")) {
-            return [StaticDedyn(value.slice(0, -2))];
-        }
-        if (value.startsWith("(")) {
-            const vals = value.slice(1, -1).split(" | ").map((v) => StaticDedyn(v));
-            if (vals.length === 1) {
-                return vals[0];
-            }
-            return vals;
-        }
-        switch (value) {
-            case "number": return 0;
-            case "boolean": return false;
-            case "string": return "";
-            case "undefined": return undefined;
-            case "any": return null;
-            case "null": return null;
-            case "true": return true;
-            case "false": return false;
-            case "unknown": return null;
-        }
-        if (!isNaN(Number(value))) {
-            return Number(value);
-        }
-        if (value === "status") {
-            return "StatusCode.SuccessOK";
-        }
-        console.warn("Unknown static value: " + value);
-    }
-    if (typeof value === "number" || typeof value === "boolean") {
-        return value;
-    }
-    console.warn("Unhandled type in raw: ", typeof value, "(", value, ")");
-    return value;
+function RawFormat([input, mode, template]: SchemaFormat) {
+    const output = Array.isArray(mode) && mode[0] === "clemDyn" && mode.length === 2
+        ? DeDyn(mode[1])
+        : template;
+    return { input, output: output ?? null };
 }
 
 function DeDyn(value: any) {
+    if (value === null) return null;
     if (typeof value === "object") {
         if (Array.isArray(value)) {
             if (value.length === 0) return null;
@@ -169,10 +105,10 @@ function SchemaToString(schema: object, level = 0) {
     const result = `{\n${spaces}${entries.map(([key, value]) => {
         if (key.startsWith("$")) {
             if (key === "$") {
-                if (Array.isArray(value[0])) {
+                if (Array.isArray(value)) {
                     return "   $: [" + value.map((shape) => ConvertShapeToFunctionType(shape)).join(", ") + "]";
                 }
-                return `   $: ${ConvertShapeToFunctionType(value)}`;
+                return `   $: ${ConvertShapeToFunctionType(value.format)}`;
             }
             return `   ${key}: ${ConvertShapeToFunctionType(value)}`;
         }
@@ -186,11 +122,13 @@ function SchemaToString(schema: object, level = 0) {
     return result;
 }
 
-function ConvertShapeToFunctionType(shape: [object, ReturnMode]) {
-    const params = Object.entries(shape[0]).length === 0 ? "" : TypeFromShape(shape[0], true);
+function ConvertShapeToFunctionType(shape: SchemaFormat) {
+    const input = shape[0];
+    const empty = input && !Array.isArray(input) && typeof input === "object" && Object.keys(input).length === 0;
+    const params = empty ? "" : `args: ${TypeFromShape(input, false, false, true)}`;
     switch (shape[1]) {
-        case "void": return `(${params}) => void`;
-        case "status": return `(${params}) => [StatusCode, string]`;
+        case "void": return `(${params}) => null`;
+        case "status": return `(${params}) => string`;
         case "unknown": return `(${params}) => unknown`;
         default: { // ! there's likely a bug hiding here, especially in the dynamic part
             if (shape[1][0] === "clemDyn") {
@@ -227,24 +165,26 @@ function ConvertShapeToFunctionType(shape: [object, ReturnMode]) {
 }
 
 type ReturnMode = "void" | "status" | "unknown" | [any] | ["clemDyn", any];
+type SchemaFormat = [input: any, mode: ReturnMode, template: unknown];
 
 function GenerateSchema() {
-    const pipelines = store.get<Map<string, [string, any][][]>>("pipelines");
-    const pipes = Array.from(pipelines.entries()).map(([path, group]) => {
-        const shapes = group.map((pipeline) => {
-            const shape = pipeline.find((p) => p[0] === "shape")?.[1] as object ?? {}
+    const routes = store.get<Map<string, Route>>("routes");
+    const pipes = Array.from(routes.values()).filter(route => route.pipelines.length).map(({ path, pipelines }) => {
+        const shapes = pipelines.map((pipeline) => {
+            const shapeStep = pipeline.find((p) => p[0] === "shape");
+            const shape = shapeStep ? shapeStep[1] : {};
             const returnInfo = pipeline[pipeline.length - 1] as unknown as [string, any, any];
             if (returnInfo[0] === "close") {
-                return [shape, "void"] as [object, ReturnMode];
+                return [shape, "void", null] as SchemaFormat;
             } else if (returnInfo[0] === "status") {
-                return [shape, "status"] as [object, ReturnMode];
+                return [shape, "status", returnInfo[1].body] as SchemaFormat;
             } else if (returnInfo[0] === "dynamic") {
                 if (returnInfo[2] === undefined) {
-                    return [shape, "unknown"] as [object, ReturnMode];
+                    return [shape, "unknown", null] as SchemaFormat;
                 }
-                return [shape, ["clemDyn", returnInfo[2]]] as [object, ReturnMode];
+                return [shape, ["clemDyn", returnInfo[2]], null] as SchemaFormat;
             } else {
-                return [shape, typeof returnInfo[2] === "undefined" ? "unknown" : [returnInfo[2]]] as [object, ReturnMode];
+                return [shape, typeof returnInfo[2] === "undefined" ? "unknown" : [returnInfo[2]], returnInfo[1]] as SchemaFormat;
             }
         })
             .filter((shape, i, arr) => arr.indexOf(shape) === i);
@@ -254,13 +194,13 @@ function GenerateSchema() {
         if (path.endsWith("/")) {
             path = path.slice(0, -1);
         }
-        return [path, shapes] as [string, [object, ReturnMode][]];
+        return [path, shapes] as [string, SchemaFormat[]];
     });
     return GroupByLevel(pipes);
 }
 
 function SafeName(name: string) {
-    return IsNameSafe(name) ? name : `'${name}'`;
+    return IsNameSafe(name) ? name : JSON.stringify(name);
 }
 
 function IsNameSafe(name: string) {
@@ -268,6 +208,7 @@ function IsNameSafe(name: string) {
 }
 
 export function TypeFromShape<T extends object>(shape: T, includeBlanks = false, dynamicMode = false, wrapString = false): string {
+    if (shape === null) return "null";
     if (Array.isArray(shape)) {
         if (dynamicMode) {
             if (shape.length === 0) {
@@ -295,7 +236,7 @@ export function TypeFromShape<T extends object>(shape: T, includeBlanks = false,
                 return "string";
             }
             if (wrapString || dynamicMode) {
-                return `"${shape}"`;
+                return JSON.stringify(shape);
             }
             return shape;
         case "object":
@@ -317,15 +258,15 @@ export function TypeFromShape<T extends object>(shape: T, includeBlanks = false,
     return `{${params.join(", ")}}`;
 }
 
-function GroupByLevel(pipelines: [string, [object, ReturnMode][]][]) {
-    const grouped = {};
+function GroupByLevel(pipelines: [string, SchemaFormat[]][]) {
+    const grouped = Object.create(null);
     for (const [path, shapes] of pipelines) {
         const parts = path.split("/").filter((p) => p.length > 0);
         let current = grouped;
         for (let i = 0; i < parts.length; i++) {
             const part = parts[i];
-            if (!current.hasOwnProperty(part)) {
-                current[part] = {};
+            if (!Object.prototype.hasOwnProperty.call(current, part)) {
+                current[part] = Object.create(null);
             }
             current = current[part];
         }
@@ -333,7 +274,8 @@ function GroupByLevel(pipelines: [string, [object, ReturnMode][]][]) {
         switch (s.length) {
             case 0: break;
             case 1: {
-                current["$"] = s[0];
+                // Keep overloads distinct from formats whose input shape is itself an array.
+                current["$"] = { format: s[0] };
                 break;
             }
             default: {

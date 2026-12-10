@@ -1,14 +1,14 @@
 {
   "name": "clemfun-ts",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
     "start": "node dist/index.js",
-    "build": "rm -f schema.ts && tsc && tsc-alias",
-    "build-win": "del schema.ts && tsc && tsc-alias",
-    "build-blank": "tsc && tsc-alias",
-    "test": "tsc && tsc-alias && node dist/test.js"
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc && tsc-alias",
+    "build-win": "npm run build",
+    "build-blank": "npm run build",
+    "test": "npm run build && node dist/test.js"
   },
   "repository": {
     "type": "git",
@@ -22,13 +22,11 @@
   "homepage": "https://github.com/ClemCa/FunTS#readme",
   "devDependencies": {
     "@types/express": "5.0.3",
-    "concurrently": "9.2.0",
     "tsc-alias": "^1.8.10",
-    "tsc-watch": "7.1.1",
     "typescript": "^5.6.3"
   },
   "dependencies": {
-    "express": "5.1.0",
+    "express": "5.3.0",
     "prompt-sync": "^4.2.0"
   },
   "files": [

@@ -1,10 +1,15 @@
+import type { Server } from "node:http";
+import type { Authorize, RequestContext } from "./processing";
+import type { PipelineReply, Skip } from "./reply";
+
 export type ExpandableType<A, B> = A extends undefined ? B : {
     [K in keyof (A & B)]: K extends keyof B ? B[K] : K extends keyof A ? A[K] : never;
 }
 
 export type App<T> = {
     in: (path: string) => Pipeline<T>;
-    start: (port?: number, ignoreFailedAssertions?: boolean) => void;
+    start: (port?: number, ignoreFailedAssertions?: boolean) => Promise<Server>;
+    authorize: (path: string, policy: Authorize) => void;
     export: (path?: string) => void;
     schema: () => object & {
         toText: () => string;
@@ -44,18 +49,17 @@ type NoReadonly<T> = T extends readonly (infer U)[] ? U[] :
         -readonly [K in keyof T]: NoReadonly<T[K]>;
     } : T;
 
-type StatusProtected<U> = [number, DynamicArray<U>] | DynamicArray<U>;
 type OptionalPromise<T> = Promise<T> | T
 
 export type Pipeline<T> = {
-    where: (fn: (args: T) => boolean) => Pipeline<T>;
-    do: (action: (args: T) => void) => Pipeline<T>;
+    where: (fn: (args: T, context?: RequestContext) => OptionalPromise<boolean>) => Pipeline<T>;
+    do: (action: (args: T, context?: RequestContext) => OptionalPromise<void>) => Pipeline<T>;
     pass<U>(args: U): Pipeline<ExpandableType<T, U>>;
-    transform<U>(fn: (args: T) => OptionalPromise<U>): Pipeline<U>;
+    transform<U>(fn: (args: T, context?: RequestContext) => OptionalPromise<U>): Pipeline<U>;
     batch: (allowBatching: boolean) => Pipeline<T>;
     close: () => StaticAssertable<WithSideEffects>;
     static<U>(result: U, shape?: U): StaticAssertable<WithSideEffects>;
-    dynamic<U>(fn: (args: T) => OptionalPromise<StatusProtected<U>>, shape?: U): DynamicAssertable<WithSideEffects>;
+    dynamic<U>(fn: (args: T, context?: RequestContext) => OptionalPromise<DynamicArray<U> | PipelineReply | typeof Skip>, shape?: U): DynamicAssertable<WithSideEffects>;
     status: (code: number, message: string) => StaticAssertable<WithSideEffects>;
 };
 

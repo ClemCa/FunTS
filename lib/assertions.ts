@@ -1,22 +1,28 @@
+import { isDeepStrictEqual } from "node:util";
 import { DynamicAssertable, NoSideEffects, StaticAssertable, WithSideEffects } from "./app";
 import { PipelineStep } from "./processing";
+import { IsReply } from "./reply";
 import { Store } from "./store";
 const testingStore = new Store()
 const tests = testingStore.new("tests", [] as ['pipeline' | 'inspect', ...any][]);
 
-export function RunAsserts() {
+export function ResetAsserts() {
+    tests.set([]);
+}
+
+export async function RunAsserts() {
     let passed = true;
     const tsts = tests.get();
     for (let i = 0; i < tsts.length; i++) {
         const test = tsts[i];
         switch (test[0]) {
             case "pipeline":
-                if (!TestPipeline(i+1, test[1], test[2], test[3], test[4], test[5])) {
+                if (!await TestPipeline(i+1, test[1], test[2], test[3], test[4], test[5])) {
                     passed = false;
                 }
                 break;
             case "inspect":
-                if (!InspectAt(i+1, test[1], test[2], test[3], test[4], test[5], test[6])) {
+                if (!await InspectAt(i+1, test[1], test[2], test[3], test[4], test[5], test[6])) {
                     passed = false;
                 }
                 break;
@@ -91,84 +97,23 @@ export function RegisterInspectTest<T extends boolean>(id: string, __value: [str
     return MakeStaticAssertable(id, __value, noSideEffects);
 }
 
-export function TestPipeline(testNum: number, id: string, __value: [string, any][], entry: object, exit: {
+export async function TestPipeline(testNum: number, id: string, __value: [string, any][], entry: object, exit: {
     expectation: boolean;
-    result?: object;
+    result?: unknown;
+    body?: unknown;
 }, noSideEffects: boolean) {
-    const result = PipelineStep(__value, 0, entry, undefined, true, noSideEffects);
-    return VerifyResult(testNum, id, result, exit);
+    const result = await PipelineStep(__value, entry, undefined, undefined, noSideEffects);
+    const value = IsReply(exit.result) ? result.reply : result.reply?.body;
+    const matched = Boolean(result.reply) === exit.expectation &&
+        (exit.result === undefined || isDeepStrictEqual(exit.result, value)) &&
+        (exit.body === undefined || isDeepStrictEqual(exit.body, result.body));
+    if (!matched) console.error(`[Assertion #${testNum}] Pipeline ${id} did not match the expected outcome`);
+    return matched;
 }
 
-function InspectAt(testNum: number, id: string, __value: [string, any][], step: number, entry: object, body: object, noSideEffects: boolean) {
-    const res = PipelineStep(__value, step, entry, step, undefined, noSideEffects);
-    if (!Array.isArray(res) || res[0] !== "stopped") {
-        console.log(res);
-        console.error("[Assertion #" + testNum + "]", "Pipeline " + id + " stopped before inspection step " + step);
-        return false;
-    }
-    if (!CompareBodies(res[1], body)) {
-        console.error("[Assertion #" + testNum + "]", "Pipeline " + id + " failed to match expected body at step " + step, res[1], body);
-        return false;
-    }
-    return true;
-}
-
-function VerifyResult(testNum: number, id: string, result: any, exit: { expectation: boolean; result?: object; body?: object; }) {
-    if (result[0] === false) {
-        if (exit.expectation) {
-            console.error("[Assertion #" + testNum + "]","Pipeline " + id + " terminated with a rejection, expected a success");
-            return false;
-        }
-        if (exit.result !== undefined) {
-            console.warn("[Assertion #" + testNum + "]","exit.result should be undefined when expecting a pipeline rejection, this might be a library bug");
-        }
-        if (exit.body === undefined) {
-            return true;
-        }
-        if (CompareBodies(exit.body, result[1])) {
-            return true;
-        }
-        console.error("[Assertion #" + testNum + "]","Pipeline " + id + " failed to match expected body on exit, got", result[1], "expected", exit.result);
-        return false;
-    }
-    if (!exit.expectation) {
-        console.error("[Assertion #" + testNum + "]","Pipeline " + id + " returned a result ("+result[0]+"), expected a rejection");
-        return false;
-    }
-    if (exit.result !== undefined) {
-        if (!CompareAnyType(exit.result, result[0])) {
-            console.error("[Assertion #" + testNum + "]","Pipeline " + id + " failed to match expected result, got", result[0], "expected", exit.result);
-            return false;
-        }
-    }
-    if (exit.body === undefined) {
-        return true;
-    }
-    if (CompareBodies(exit.body, result[1])) {
-        return true;
-    }
-    console.error("[Assertion #" + testNum + "]","Pipeline " + id + " failed to match expected body, got", result[1], "expected", exit.body);
-    return false;
-}
-
-function CompareAnyType(a: any, b: any) {
-    if (typeof a !== typeof b) {
-        return false;
-    }
-    if (typeof a === "object") {
-        return CompareBodies(a, b);
-    }
-    return a == b; // loose equality
-}
-
-function CompareBodies(a: object, b: object) {
-    for (const key in a) {
-        if (!(key in b)) {
-            return false;
-        }
-        if (typeof a[key] !== typeof b[key]) {
-            return false;
-        }
-    }
-    return true;
+async function InspectAt(testNum: number, id: string, __value: [string, any][], step: number, entry: object, body: object, noSideEffects: boolean) {
+    const result = await PipelineStep(__value, entry, undefined, step, noSideEffects);
+    const matched = result.stopped && isDeepStrictEqual(body, result.body);
+    if (!matched) console.error(`[Assertion #${testNum}] Pipeline ${id} did not match the expected body at step ${step}`);
+    return matched;
 }

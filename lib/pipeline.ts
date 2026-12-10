@@ -2,20 +2,25 @@ import { App, Pipeline, ExpandableType, UnshapenPipeline, WithSideEffects, } fro
 import { Store } from "./store";
 import { MakeDynamicAssertable, MakeStaticAssertable } from "./assertions";
 import { Export, GetSchema, TypeFromShape } from "./export";
+import { Authorize, PipelineSteps } from "./processing";
+import { Reply } from "./reply";
+import type { Server } from "node:http";
 
 const store = new Store();
 const pipelineCount = store.new("pipelineIDs", 0);
-export type pipeline = any[] & {
-    batching: boolean;
-}
+export type RegisteredPipeline = { in: string; pipeline: PipelineSteps; batching?: boolean };
 
-export function EmptyPipeline(outCallback: (value: any) => void, startCallback: (port?: number, ignoreFailedAssertions?: boolean) => void) {
+export function EmptyPipeline(
+    outCallback: (value: RegisteredPipeline) => void,
+    startCallback: (port?: number, ignoreFailedAssertions?: boolean) => Promise<Server>,
+    authorize: (path: string, policy: Authorize) => void,
+) {
     const obj = {
         __value: {
             out: outCallback,
             start: startCallback,
-            batching: true,
         },
+        authorize,
         in: (path: string) => ApplyIn(obj, path) as UnshapenPipeline<{}>,
         start: (port?: number, ignoreFailedAssertions?: boolean) => startCallback(port, ignoreFailedAssertions),
         export: Export,
@@ -36,7 +41,8 @@ export function EmptyPipeline(outCallback: (value: any) => void, startCallback: 
     }
     return obj as unknown as {
         in: (path: string) => UnshapenPipeline<{}>,
-        start: (port?: number, ignoreFailedAssertions?: boolean) => void
+        start: typeof startCallback;
+        authorize: typeof authorize;
         export: (path?: string) => void,
         schema: () => object & {
             toText: () => string;
@@ -46,10 +52,6 @@ export function EmptyPipeline(outCallback: (value: any) => void, startCallback: 
 
 
 function ApplyIn<T>(app: App<T>, inVal: string): UnshapenPipeline<T> {
-    const isolated = inVal.split("/").reduce((acc, val) => { if(val.trim() === "") return acc; acc.push(val); return acc; }, []);
-    if(isolated.length === 1 && isolated[0] === "batch") {
-        console.error("'batch' is a reserved path, the pipeline will be ignored");
-    }
     const obj = {
         ...app,
         __value: {
@@ -116,7 +118,7 @@ function ApplyOut<T>(app: Pipeline<T>, mode, out: (value: T) => void | any, shap
 }
 
 function ApplyStatus<T>(app: Pipeline<T>, code: number, message: string) {
-    app['__value'].pipeline.push(['status', [code, message]]);
+    app['__value'].pipeline.push(['status', Reply(code, message)]);
     app['__value'].out(app['__value']);
     const id = pipelineCount.update((v) => v + 1) + "("+app['__value'].in+")";
     return MakeStaticAssertable<WithSideEffects>(id, app['__value'].pipeline, false);

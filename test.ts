@@ -1,79 +1,94 @@
-import { CreateApp } from "./index";
+import assert from "node:assert/strict";
+import type { AddressInfo } from "node:net";
+import { CreateApp, GetExpress, Reply, Skip } from "./index";
 
-const app = CreateApp();
-app.in('/')
-    .shape({
-        a: 0,
-        b: 0,
-        c: 0
-    })
-    .where(({ b }) => {
-        return b === 2
-    })
-    .transform(({ a, b, c }) => ({ a, b: b + 1, c }))
-    .do(({ a, b, c }) => console.log("Hello " + a + b + c))
-    .dynamic(async () => "super", "")
-    .withoutDo()
-    // .accepted({ a: 1, b: 2, c: 3 })
-    // .inspect({ a: 1, b: 2, c: 3 }, 2, { a: 1, b: 3, c: 3 })
-    // .rejected({ a: 1, b: 1, c: 1 })
+async function main() {
+    const app = CreateApp();
+    GetExpress().use((req, res, next) => {
+        res.locals.user = req.get("authorization");
+        next();
+    });
 
-app.in('/').status(403, 'Forbidden')
-    .accepted({ a: 1, b: 2, c: 3 })
+    app.authorize("/protected", (_body, { request }) =>
+        request.res.locals.user === "test-user" ? true : Reply(401, "Sign in"));
+    app.in("/protected/")
+        .shape({ value: 0 })
+        .batch(true)
+        .dynamic(({ value }) => {
+            if (value === -1) return Reply(422, "Invalid value");
+            if (value === -2) throw new Error("private error details");
+            if (value === -3) return Skip;
+            return Reply(201, [value, 1]);
+        }, [0])
+        .accepted({ value: 2 }, Reply(201, [2, 1]))
+        .rejected({ value: "2" });
+    app.in("/protected").static(false);
+    app.in("/private").static("private");
+    app.in("/shape").shape({ nested: { ok: false } }).static(null);
+    assert.throws(() => app.in("/BaTcH/").close(), /reserved/);
+    assert.deepEqual(app.schema()["private"].$, { input: {}, output: "private" });
 
-app.in('/noshape/').status(200, 'OK')
-
-// infers to an union of both objects
-app.in('/test/').dynamic(({}) => ({ a: 1, b: 2 }), [{ a: 0, b: 0 }, { c: 0, b: 0 }]);
-// infers to the object type
-app.in('/test2/').dynamic(({}) => ({ a: 1, b: 2 }), { a: 0, b: 0 });
-
-app.in('/test3/').static([1, 2, 3]);
-app.in('/test4/').static([0]);
-
-app.in('/test2/').dynamic(({}) => ({ a: [1, 2], b: {
-    a: [1],
-    b: 1
-} }), { a: [0, 0], b: { a: [0], b: 0 } });
-
-// infers to any
-app.in('/test5/').dynamic(({}) => 1, []);
-// infers to number[]
-app.in('/test6/').dynamic(({}) => [0, 1, 2], [0]);
-
-
-app.in('/test7/').dynamic(({}) => true, [false, 0]);
-
-app.in('/test8/').dynamic(({}) => [true, 0], [[false, 0]]);
-app.in('/test9/').dynamic(({}) => ({a: true}), {a: false} as const);
-
-app.in("/test10/").static("hello");
-
-app.in("/test11/").dynamic(({}) => ({ a: ["hello", "world"] }), { a: [""] });
-
-app.in("/test12/").dynamic(({}) => ([200, ["hello", "world"]]), [""]);
-
-app.export('schema.ts');
-app.start();
-
-
-fetch('http://localhost:3000/batch', {
-    method: 'POST',
-    headers: {
-        'Content-Type': 'application/json',
-        'batched': 'false'
-    },
-    body: JSON.stringify([["/", {
-        a: 1,
-        b: 1,
-        c: 1
-    }, false], ["/", {a: 1, b: 2, c: 3}, false]])
-}).then(async res => {
-    if(res.status === 200) {
-        console.log(await res.json());
+    const server = await app.start(0);
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    async function post(path: string, body: unknown, batched = false, authorized = true) {
+        const response = await fetch(url + path, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "batched": String(batched),
+                ...(authorized ? { authorization: "test-user" } : {}),
+            },
+            body: JSON.stringify(body),
+        });
+        return { status: response.status, body: await response.json() };
     }
-    else {
-        console.error("Failed to batch");
-        console.log(await res.text());
+
+    try {
+        assert.deepEqual(await post("/protected", { value: 2 }), { status: 201, body: [2, 1] });
+        assert.deepEqual(await post("/protected", { value: -3 }), { status: 200, body: false });
+        assert.equal((await post("/protected", { value: 2 }, false, false)).status, 401);
+        assert.deepEqual(await post("/protected", [{ value: 2 }], true, false), {
+            status: 200, body: [{ status: 401, body: "Sign in" }],
+        });
+        assert.deepEqual(await post("/batch", [["/protected", { value: 2 }, false]], false, false), {
+            status: 200, body: [{ status: 401, body: "Sign in" }],
+        });
+        assert.deepEqual(await post("/protected", [{ value: 2 }, { value: -1 }, { value: -2 }], true), {
+            status: 200,
+            body: [
+                { status: 201, body: [2, 1] },
+                { status: 422, body: "Invalid value" },
+                { status: 500, body: "Internal server error" },
+            ],
+        });
+        assert.deepEqual(await post("/batch/", [
+            ["/protected", [{ value: 2 }], true],
+            ["/private", {}, false],
+            ["/missing", {}, false],
+        ]), {
+            status: 200,
+            body: [
+                { status: 200, body: [{ status: 201, body: [2, 1] }] },
+                { status: 403, body: "Batching is disabled for this route" },
+                { status: 404, body: "Not found" },
+            ],
+        });
+        assert.equal((await post("/private", [{}], true)).status, 403);
+        assert.equal((await post("/protected", {}, true)).status, 400);
+        assert.equal((await post("/batch", [["/batch/", [], false]])).status, 400);
+        assert.equal((await post("/batch", [["/protected", Array(51).fill({ value: 1 }), true]])).status, 413);
+        assert.equal((await post("/shape", { nested: {} })).status, 404);
+        assert.deepEqual(await post("/shape", { nested: { ok: true } }), { status: 200, body: null });
+    } finally {
+        await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     }
+
+    const next = CreateApp(true);
+    next.in("/unconfigured").batch(true).close();
+    await assert.rejects(next.start(0), /requires an authorization policy/);
+}
+
+void main().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
 });
